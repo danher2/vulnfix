@@ -16,18 +16,14 @@ one before it runs it:
 At the end it writes vulnfix-report.md, ready to paste into the MR.
 
 Usage:
-  python vulnfix.py vulns.csv                  # run in the project folder
-  python vulnfix.py vulns.csv --project ../app
-  python vulnfix.py vulns.csv --no-pause       # don't stop between steps
+  python vulnfix.py                            # run in the project folder
+  python vulnfix.py --project ../app
+  python vulnfix.py --add                      # add more findings first
+  python vulnfix.py my-findings.csv            # use another findings file
 
-CSV columns (header row required):
-  package,fixed_version,cve,severity
-  cross-spawn,6.0.7;7.0.5,CVE-2024-21538,critical
-  com.fasterxml.jackson.core:jackson-databind,2.15.0,CVE-2023-35116,high
-  golang.org/x/net,v0.23.0,CVE-2023-45288,medium
-
-  - Maven/Gradle packages are group:artifact.
-  - Several fixed versions (one per major line) are separated with ';'.
+The findings live in vulns.csv. You don't have to edit it: when it is missing or
+empty, the script creates it and asks you for each finding (package, fixed
+version, CVE, severity), then saves your answers there for the next run.
 
 Standard library only. Python 3.8+.
 """
@@ -1076,18 +1072,102 @@ def detect(root, args):
     return None
 
 
+CSV_HEADER = ["package", "fixed_version", "cve", "severity"]
+
+PACKAGE_HINT = {
+    "npm": "the package name, e.g. cross-spawn",
+    "gradle": "group:artifact, e.g. com.fasterxml.jackson.core:jackson-databind",
+    "maven": "group:artifact, e.g. com.fasterxml.jackson.core:jackson-databind",
+    "go": "the module path, e.g. golang.org/x/net  (stdlib for the Go standard library)",
+}
+SEVERITIES = {"c": "critical", "h": "high", "m": "medium", "l": "low", "i": "info", "u": "unknown"}
+
+
+def split_fixes(text):
+    """'6.0.7;7.0.5', '6.0.7, 7.0.5' or 'Upgrade to version 7.0.5 or above' -> versions."""
+    return [t for t in re.split(r"[;,|\s]+", text or "") if re.match(r"v?\d", t)]
+
+
+def normalize_package(eco_name, pkg):
+    """GitLab shows Maven/Gradle packages as group/artifact; the tools want group:artifact."""
+    pkg = pkg.strip()
+    if eco_name in ("gradle", "maven") and ":" not in pkg and pkg.count("/") == 1:
+        pkg = pkg.replace("/", ":")
+    return pkg
+
+
+def normalize_cve(cve):
+    cve = cve.strip()
+    return cve.upper() if cve.lower().startswith(("cve-", "ghsa-")) else (cve or "-")
+
+
+def normalize_severity(sev):
+    sev = sev.strip().lower()
+    return SEVERITIES.get(sev[:1], sev) if sev else "-"
+
+
 def load_findings(path):
     findings = []
     with open(path, newline="", encoding="utf-8-sig") as fh:
         rows = [r for r in fh if r.strip() and not r.lstrip().startswith("#")]
-    for row in csv.DictReader(rows):
-        row = {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
-        if not row.get("package") or not row.get("fixed_version"):
+    # header row is optional: without one, columns are package,fixed_version,cve,severity
+    has_header = bool(rows) and "package" in rows[0].lower()
+    for row in csv.DictReader(rows, fieldnames=None if has_header else CSV_HEADER):
+        row = {k.strip().lower(): (v or "").strip() for k, v in row.items() if isinstance(k, str)}
+        fixes = split_fixes(row.get("fixed_version"))
+        if not row.get("package") or not fixes:
             continue
-        fixes = [v.strip() for v in re.split(r"[;|]", row["fixed_version"]) if v.strip()]
         findings.append({"package": row["package"], "fixes": fixes,
-                         "cve": row.get("cve") or "-", "severity": row.get("severity") or "-"})
+                         "cve": normalize_cve(row.get("cve") or ""),
+                         "severity": normalize_severity(row.get("severity") or "")})
     return findings
+
+
+def save_findings(path, findings):
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(CSV_HEADER)
+        for f in findings:
+            w.writerow([f["package"], ";".join(f["fixes"]), f["cve"], f["severity"]])
+
+
+def ask(question):
+    try:
+        return input(f"   {question} > ").strip()
+    except EOFError:
+        return ""
+
+
+def prompt_findings(eco_name, start=1):
+    """Ask for findings one question at a time. Returns the list (may be empty)."""
+    banner("Add the findings from the MR's security widget")
+    say("Open each finding in the MR and answer the questions below, one finding at a time.")
+    say("You can paste text straight from the widget. Press Enter on an empty package to finish.")
+    found = []
+    while True:
+        n = start + len(found)
+        print()
+        say(bold(f"Finding {n}"))
+        say(dim(f"Package: {PACKAGE_HINT.get(eco_name, 'the package name')}"))
+        pkg = normalize_package(eco_name, ask("Package (Enter = done)"))
+        if not pkg:
+            break
+        if eco_name in ("gradle", "maven") and ":" not in pkg:
+            say(yellow(f"For {eco_name} this needs the group too, as group:artifact. "
+                       "Copy it from the widget's 'Dependency' line and try again."))
+            continue
+        say(dim("Fixed version: from the widget's 'Solution', e.g. 7.0.5. Several major lines? "
+                "Enter them all: 6.0.6 7.0.5"))
+        fixes = []
+        while not fixes:
+            fixes = split_fixes(ask("Fixed version(s)"))
+            if not fixes:
+                say(yellow("A fixed version is needed, e.g. 7.0.5 (or 'Upgrade to version 7.0.5' pasted as is)."))
+        cve = normalize_cve(ask("CVE, e.g. CVE-2024-21538 (Enter = skip)"))
+        sev = normalize_severity(ask("Severity: critical / high / medium / low  (c/h/m/l, Enter = skip)"))
+        found.append({"package": pkg, "fixes": fixes, "cve": cve, "severity": sev})
+        say(green(f"Added: {pkg}  fixed in {', '.join(fixes)}  {cve}  {sev}"))
+    return found
 
 
 def print_copies(copies, fixes):
@@ -1309,7 +1389,9 @@ def write_report(path, report, eco):
 def main():
     global USE_COLOR, PAUSE
     ap = argparse.ArgumentParser(description="Guided fixer for vulnerable dependencies.")
-    ap.add_argument("csv", help="CSV with columns package,fixed_version,cve,severity")
+    ap.add_argument("csv", nargs="?", default="vulns.csv",
+                    help="findings file (default: vulns.csv; created and filled in for you if missing or empty)")
+    ap.add_argument("--add", action="store_true", help="add more findings to the file before running")
     ap.add_argument("--project", default=".", help="project folder (default: current folder)")
     ap.add_argument("--ecosystem", choices=["auto", "npm", "gradle", "maven", "go"], default="auto")
     ap.add_argument("--maven-repo", help="internal Maven repo URL (Gradle/Maven); or VULNFIX_MAVEN_REPO")
@@ -1332,9 +1414,25 @@ def main():
     if not eco:
         print(red(f"No package.json, build.gradle(.kts), pom.xml or go.mod found in {root}."))
         sys.exit(2)
-    findings = load_findings(args.csv)
+    csv_path = os.path.abspath(args.csv)
+    if not os.path.exists(csv_path):
+        save_findings(csv_path, [])
+        print(dim(f"Created an empty findings file: {csv_path}"))
+    findings = load_findings(csv_path)
+    for f in findings:
+        f["package"] = normalize_package(eco.name, f["package"])
+    if not findings or args.add:
+        if findings:
+            print(dim(f"{len(findings)} finding(s) already in {csv_path}."))
+        new = prompt_findings(eco.name, start=len(findings) + 1)
+        if new:
+            findings += new
+            save_findings(csv_path, findings)
+            print()
+            say(green(f"Saved {len(findings)} finding(s) to {csv_path}."))
+            say(dim("Next time just run the same command; use --add to add more."))
     if not findings:
-        print(red("No findings in the CSV. Expected a header: package,fixed_version,cve,severity"))
+        print(red(f"No findings to work on. Run it again and enter at least one, or fill in {csv_path}."))
         sys.exit(2)
 
     banner(f"vulnfix  |  {eco.name} project at {root}  |  {len(findings)} finding(s)")

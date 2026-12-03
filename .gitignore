@@ -2,3 +2,4 @@
 vulns.csv
 vulnfix-report.md
 __pycache__/
+vulns.example.csv

@@ -29,8 +29,8 @@ Keep it in its own folder so it never shows up in your project's git changes:
 ```
 C:\tools\vulnfix\
     vulnfix.py
-    vulns.csv              <- your copy of vulns.example.csv
     runbook.pdf
+    vulns.csv              <- created for you on the first run
 
 C:\code\my-app\            <- the project you want to analyze
     package.json   (or build.gradle / pom.xml / go.mod)
@@ -47,32 +47,47 @@ python --version     # 3.8 or later
 npm --version        # or: gradle --version / mvn --version / go version
 ```
 
-**2. Fill in the CSV.** Copy `vulns.example.csv` to `vulns.csv` and add one line per finding from the MR's security widget:
-
-```
-package,fixed_version,cve,severity
-cross-spawn,6.0.7;7.0.5,CVE-2024-21538,critical
-```
-
-- npm: the package name
-- Gradle/Maven: `group:artifact`, e.g. `com.fasterxml.jackson.core:jackson-databind`
-- Go: the module path, or `stdlib` for Go standard-library findings
-- Several fixed versions (one per major line) are separated with `;`
-- Lines starting with `#` are ignored
-
-**3. Run it**, either way:
+**2. Run it**, either way:
 
 ```powershell
-# A: from the project folder
+# A: from the tool folder, pointing at the project (recommended)
+cd C:\tools\vulnfix
+python vulnfix.py --project C:\code\my-app
+
+# B: from the project folder
 cd C:\code\my-app
 python C:\tools\vulnfix\vulnfix.py C:\tools\vulnfix\vulns.csv
-
-# B: from the tool folder, pointing at the project
-cd C:\tools\vulnfix
-python vulnfix.py vulns.csv --project C:\code\my-app
 ```
 
-**4. Follow the prompts.** At each pause press **Enter** to continue, **s** to skip the finding or **q** to stop. Nothing in your project changes until you answer **y**. Vulnerable copies are marked `[X]`, fixed ones `[OK]`.
+`vulns.csv` is created in the folder you run from (or at the path you give). With option B, give the full path as shown, so the file isn't created inside your project.
+
+**3. Answer the questions.** You don't edit any file. On the first run `vulns.csv` doesn't exist yet, so the script creates it and asks you for each finding in the MR's security widget, one at a time:
+
+```
+Finding 1
+Package: the package name, e.g. cross-spawn
+Package (Enter = done) > cross-spawn
+Fixed version(s) > Upgrade to version 6.0.6, 7.0.5 or above
+CVE, e.g. CVE-2024-21538 (Enter = skip) > CVE-2024-21538
+Severity: critical / high / medium / low  (c/h/m/l, Enter = skip) > c
+Added: cross-spawn  fixed in 6.0.6, 7.0.5  CVE-2024-21538  critical
+
+Finding 2
+Package (Enter = done) >              <- just Enter when you have no more
+```
+
+Where to find each answer in the widget:
+
+| Question | In the MR's security widget | What to type |
+| --- | --- | --- |
+| Package | the **Dependency** line, e.g. `cross-spawn 7.0.3` | the name without the version. The example shown is the right format for your project (npm name, `group:artifact` for Gradle/Maven, module path or `stdlib` for Go). GitLab's `group/artifact` is accepted as is. |
+| Fixed version(s) | the **Solution** line, e.g. `Upgrade to version 7.0.5 or above` | the version, or paste the whole sentence. If it lists several (one per major line), enter them all. |
+| CVE | the **Identifiers**, e.g. `CVE-2024-21538` | optional |
+| Severity | the **Severity** badge | optional; `c`, `h`, `m` or `l` is enough |
+
+Your answers are saved to `vulns.csv`, so the next run starts straight away. To add more findings later, run it with `--add`. To start over for another MR, delete `vulns.csv`. You *can* still open it in Excel or a text editor if you prefer; the columns are `package,fixed_version,cve,severity`.
+
+**4. Follow the steps.** At each pause press **Enter** to continue, **s** to skip the finding or **q** to stop. Nothing in your project changes until you answer **y**. Vulnerable copies are marked `[X]`, fixed ones `[OK]`.
 
 **5. Afterwards:**
 
@@ -142,6 +157,8 @@ If the internal repo needs a login, set `VULNFIX_REPO_USER` and `VULNFIX_REPO_TO
 | `--sync-days N` | the public-to-internal sync period isn't 7 days |
 | `--no-pause` | you want the whole run without stopping |
 | `--no-describe` | you want to skip the Explain step's registry lookups |
+| `--add` | you want to add more findings to `vulns.csv` before it runs |
+| `<file>.csv` as first argument | you keep findings in a different file, e.g. one per project |
 | `--report <file>` | you want the report under another name |
 
 ## Notes
