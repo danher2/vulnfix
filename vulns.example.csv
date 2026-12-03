@@ -1,0 +1,8 @@
+package,fixed_version,cve,severity
+# npm: package name. Several fixed versions (one per major line) separated by ;
+cross-spawn,6.0.7;7.0.5,CVE-2024-21538,critical
+websocket-driver,0.8.1,CVE-XXXX-XXXXX,high
+# Gradle/Maven: group:artifact
+# com.fasterxml.jackson.core:jackson-databind,2.15.0,CVE-XXXX-XXXXX,high
+# Go: module path (use stdlib for Go standard library findings)
+# golang.org/x/net,v0.23.0,CVE-XXXX-XXXXX,medium

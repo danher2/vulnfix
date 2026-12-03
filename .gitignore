@@ -1,0 +1,4 @@
+# your real findings and generated reports
+vulns.csv
+vulnfix-report.md
+__pycache__/
