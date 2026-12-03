@@ -8,6 +8,8 @@ one before it runs it:
   1. TRACE   - where the package comes from (direct / transitive, runtime / dev)
   2. EXPLAIN - what the package is for, and why your project pulls it in
   3. CHECK   - is the fixed version in your INTERNAL repo, or only public?
+               If only public: when it was published, and the date it should
+               reach the internal repo (7-day sync period, see --sync-days)
   4. FIX     - the recommended fix, applied only after you confirm
   5. VERIFY  - trace again and confirm only fixed versions remain
 
@@ -33,6 +35,9 @@ Standard library only. Python 3.8+.
 import argparse
 import base64
 import csv
+import datetime
+import email.utils
+import glob
 import json
 import os
 import re
@@ -172,10 +177,14 @@ def is_vulnerable(current, fixes):
     return vcmp(current, relevant_fix(current, fixes)) < 0
 
 
-def pick_target(current, fix, available):
-    """Lowest available version >= fix, preferring the current major line."""
+def pick_target(current, fix, available, fixes=None):
+    """Lowest available version >= fix, preferring the current major line.
+
+    With `fixes`, a version on another major line must also be fixed on ITS line
+    (6.0.5 -> 7.0.3 is no fix when 7.x is fixed only in 7.0.5)."""
     ok = [v for v in available if vcmp(v, fix) >= 0
-          and (not is_prerelease(v) or is_prerelease(fix))]
+          and (not is_prerelease(v) or is_prerelease(fix))
+          and (fixes is None or not is_vulnerable(v, fixes))]
     if not ok:
         return None, False
     same = sorted([v for v in ok if major(v) == major(current)], key=vkey)
@@ -196,6 +205,54 @@ def short_desc(text, limit=90):
 
 def mark(version, fixes):
     return red(f"[X] {version}") if is_vulnerable(version, fixes) else green(f"[OK] {version}")
+
+
+# --------------------------------------------------------------------------
+# Internal mirror sync estimate
+# --------------------------------------------------------------------------
+
+SYNC_DAYS = 7  # a version published publicly reaches the internal repo after this many days
+
+
+def today_utc():
+    return datetime.datetime.now(datetime.timezone.utc).date()
+
+
+def to_date(text):
+    """'2024-11-14T18:05:23.456Z' (anything starting with YYYY-MM-DD) -> date, else None."""
+    m = re.match(r"\s*(\d{4})-(\d{2})-(\d{2})", text or "")
+    if not m:
+        return None
+    try:
+        return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+def plural(n, word):
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def sync_estimate(published, days=SYNC_DAYS, today=None):
+    """When a version published publicly on `published` should reach the internal repo.
+
+    Returns (lines to print, short note for the report, overdue?)."""
+    today = today or today_utc()
+    eta = published + datetime.timedelta(days=days)
+    ago = max((today - published).days, 0)
+    left = (eta - today).days
+    first = (f"Published publicly on {published.isoformat()} "
+             f"({'today' if ago == 0 else plural(ago, 'day') + ' ago'}).")
+    if left > 0:
+        return ([first, f"Expected in the internal repo in about {plural(left, 'day')}, "
+                        f"on {eta.isoformat()} ({days}-day sync period)."],
+                f"expected internally {eta.isoformat()}", False)
+    if left == 0:
+        return ([first, f"Expected in the internal repo today, {eta.isoformat()} ({days}-day sync period)."],
+                f"expected internally {eta.isoformat()}", False)
+    return ([first, f"Should have reached the internal repo on {eta.isoformat()}: "
+                    f"{plural(-left, 'day')} overdue. Ask the repository owners why it has not synced."],
+            f"overdue since {eta.isoformat()}, ask repo owners", True)
 
 
 # --------------------------------------------------------------------------
@@ -241,6 +298,10 @@ class Ecosystem:
 
     def verify_hint(self):
         return ""
+
+    def published(self, pkg, version):
+        """Date `version` was published on the PUBLIC registry, or None if unknown."""
+        return None
 
     # ---- descriptions (what is this package for?) ----
     _desc_cache = None
@@ -419,6 +480,16 @@ class Npm(Ecosystem):
             fh.write(json.dumps(data, indent=indent, ensure_ascii=False) + "\n")
         say(green("package.json updated."))
 
+    def published(self, pkg, version):
+        code, out, _ = run(["npm", "view", pkg, "time", "--json", "--registry", self.PUBLIC],
+                           self.root, show=False)
+        if code != 0:
+            return None
+        try:
+            return to_date((json.loads(out) or {}).get(version))
+        except (json.JSONDecodeError, AttributeError):
+            return None
+
     def verify_hint(self):
         return "npm run build && npm test   (then: npm audit)"
 
@@ -430,37 +501,92 @@ class Npm(Ecosystem):
 MAVEN_CENTRAL = "https://repo1.maven.org/maven2"
 
 
-def detect_internal_repo(root):
-    """Best guess at the internal Maven repo URL from build files / settings.xml."""
-    env = os.environ.get("VULNFIX_MAVEN_REPO")
-    if env:
-        return env
-    candidates = []
-    for name in ("settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts", "pom.xml"):
-        p = os.path.join(root, name)
-        if os.path.exists(p):
-            text = open(p, encoding="utf-8", errors="replace").read()
-            candidates += re.findall(r"""url\s*[=(]?\s*(?:uri\s*\(\s*)?["'](https?://[^"']+)["']""", text)
-            candidates += re.findall(r"<url>\s*(https?://[^<\s]+)\s*</url>", text)
-    m2 = os.path.join(os.path.expanduser("~"), ".m2", "settings.xml")
-    if os.path.exists(m2):
-        text = open(m2, encoding="utf-8", errors="replace").read()
-        candidates = re.findall(r"<mirror>.*?<url>\s*(https?://[^<\s]+)\s*</url>", text, re.S) + candidates
-    for c in candidates:
-        if "repo1.maven.org" not in c and "plugins.gradle.org" not in c and "repo.maven.apache.org" not in c:
-            return c
-    return None
+PUBLIC_MAVEN_HOSTS = ("repo1.maven.org", "repo.maven.apache.org", "central.sonatype.com",
+                      "oss.sonatype.org", "s01.oss.sonatype.org", "plugins.gradle.org",
+                      "jcenter.bintray.com", "maven.google.com", "dl.google.com",
+                      "jitpack.io", "repo.spring.io")
+# url "https://..." / url = uri("https://...") / maven("https://...")
+GRADLE_URL = re.compile(r"""(?:\burl\s*[=(]?\s*(?:uri\s*\(\s*)?|\bmaven\s*\(\s*)["'](https?://[^"'\s]+)["']""")
+# gradle.properties entries whose key looks like a repository: artifactoryUrl=https://...
+REPO_PROP = re.compile(r"^\s*([\w.\-]*(?:repo|maven|artifactory|nexus|mirror)[\w.\-]*)\s*[=:]\s*(https?\\?://\S+)",
+                       re.I | re.M)
 
 
-def http_get(url, quiet=False):
-    """GET a URL with optional repo credentials. Returns (text, http_status or None)."""
-    req = urllib.request.Request(url)
+def _read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def mask_url(url):
+    """Hide credentials written into a URL (https://user:pass@host)."""
+    return re.sub(r"//[^/@\s]+@", "//***@", url)
+
+
+def _xml_urls(text, block):
+    """<url> values inside every <block>...</block> of an XML file."""
+    urls = []
+    for b in re.findall(rf"<{block}>(.*?)</{block}>", text, re.S):
+        urls += re.findall(r"<url>\s*(https?://[^<\s]+)\s*</url>", b)
+    return urls
+
+
+def maven_repo_candidates(root, kind):
+    """Possible internal Maven repo URLs, most likely first, as (url, where it was found).
+
+    Gradle: ~/.gradle init scripts, gradle.properties, settings/build files, then ~/.m2.
+    Maven:  ~/.m2/settings.xml mirrors and repositories, then pom.xml <repositories>
+            (never the project's own <url>, <scm> or <distributionManagement>).
+    Public repositories (Maven Central, Gradle plugin portal, Google, JitPack...) are skipped."""
+    home = os.path.expanduser("~")
+    gradle_home = os.environ.get("GRADLE_USER_HOME") or os.path.join(home, ".gradle")
+
+    m2_text = _read(os.path.join(home, ".m2", "settings.xml"))
+    m2_found = [(u, "~/.m2/settings.xml <mirror>") for u in _xml_urls(m2_text, "mirror")]
+    m2_found += [(u, "~/.m2/settings.xml <repository>") for u in _xml_urls(m2_text, "repository")]
+
+    gradle_found = []
+    inits = [os.path.join(gradle_home, n) for n in ("init.gradle", "init.gradle.kts")]
+    inits += sorted(glob.glob(os.path.join(gradle_home, "init.d", "*.gradle*")))
+    for p in inits:
+        gradle_found += [(u, p) for u in GRADLE_URL.findall(_read(p))]
+    for p in (os.path.join(root, "gradle.properties"), os.path.join(gradle_home, "gradle.properties")):
+        gradle_found += [(u.replace("\\:", ":"), f"{p} ({k})") for k, u in REPO_PROP.findall(_read(p))]
+    for n in ("settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"):
+        gradle_found += [(u, n) for u in GRADLE_URL.findall(_read(os.path.join(root, n)))]
+
+    pom = _read(os.path.join(root, "pom.xml"))
+    pom_found = [(u, "pom.xml <repositories>") for u in _xml_urls(pom, "repositories")]
+    pom_found += [(u, "pom.xml <pluginRepositories>") for u in _xml_urls(pom, "pluginRepositories")]
+
+    ordered = gradle_found + m2_found if kind == "gradle" else m2_found + pom_found
+    out, seen = [], set()
+    for url, src in ordered:
+        url = url.rstrip("/")
+        if url in seen or any(h in url for h in PUBLIC_MAVEN_HOSTS):
+            continue
+        seen.add(url)
+        out.append((url, src))
+    return out
+
+
+def add_repo_auth(req):
+    """Add VULNFIX_REPO_USER / VULNFIX_REPO_TOKEN. Only ever call this for the INTERNAL repo."""
     user = os.environ.get("VULNFIX_REPO_USER")
     token = os.environ.get("VULNFIX_REPO_TOKEN")
     if token and user:
         req.add_header("Authorization", "Basic " + base64.b64encode(f"{user}:{token}".encode()).decode())
     elif token:
         req.add_header("Authorization", "Bearer " + token)
+
+
+def http_get(url, quiet=False, auth=False):
+    """GET a URL (with repo credentials only if auth=True). Returns (text, http_status or None)."""
+    req = urllib.request.Request(url)
+    if auth:
+        add_repo_auth(req)
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
             return r.read().decode("utf-8", "replace"), r.status
@@ -468,7 +594,7 @@ def http_get(url, quiet=False):
         return None, e.code
     except (URLError, OSError) as e:
         if not quiet:
-            say(yellow(f"Could not reach {url}: {e}"))
+            say(yellow(f"Could not reach {mask_url(url)}: {e}"))
         return None, None
 
 
@@ -490,7 +616,7 @@ def maven_pom_description(repos, entry):
         if not repo:
             continue
         url = f"{repo.rstrip('/')}/{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom"
-        text, _ = http_get(url, quiet=True)
+        text, _ = http_get(url, quiet=True, auth=repo != MAVEN_CENTRAL)
         if not text:
             continue
         text = re.sub(r"<parent>.*?</parent>", "", text, flags=re.S)
@@ -504,24 +630,32 @@ def maven_pom_description(repos, entry):
 def maven_versions(repo, coord):
     group, _, artifact = coord.partition(":")
     url = f"{repo.rstrip('/')}/{group.replace('.', '/')}/{artifact}/maven-metadata.xml"
-    show_cmd(["GET", url])
+    show_cmd(["GET", mask_url(url)])
     req = urllib.request.Request(url)
-    user = os.environ.get("VULNFIX_REPO_USER")
-    token = os.environ.get("VULNFIX_REPO_TOKEN")
-    if token and user:
-        req.add_header("Authorization", "Basic " + base64.b64encode(f"{user}:{token}".encode()).decode())
-    elif token:
-        req.add_header("Authorization", "Bearer " + token)
+    if repo != MAVEN_CENTRAL:
+        add_repo_auth(req)
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
             xml = r.read().decode("utf-8", "replace")
     except HTTPError as e:
-        say(yellow(f"HTTP {e.code} from {url}"))
+        say(yellow(f"HTTP {e.code} from {mask_url(url)}"))
         return [] if e.code == 404 else None
     except (URLError, OSError) as e:
-        say(yellow(f"Could not reach {url}: {e}"))
+        say(yellow(f"Could not reach {mask_url(url)}: {e}"))
         return None
     return re.findall(r"<version>\s*([^<\s]+)\s*</version>", xml)
+
+
+def maven_published(coord, version):
+    """Date a version was published on Maven Central (Last-Modified of its .pom), or None."""
+    group, _, artifact = coord.partition(":")
+    url = f"{MAVEN_CENTRAL}/{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=20) as r:
+            modified = r.headers.get("Last-Modified")
+        return email.utils.parsedate_to_datetime(modified).date() if modified else None
+    except (HTTPError, URLError, OSError, TypeError, ValueError):
+        return None
 
 
 def find_lines(root, files, needle):
@@ -604,10 +738,25 @@ class Gradle(Ecosystem):
 
     def internal_repo(self):
         if self.repo is None:
-            self.repo = (self.args.maven_repo if self.args else None) or detect_internal_repo(self.root) or ""
-            if self.repo:
-                say(dim(f"Internal repo: {self.repo}  (override with --maven-repo)"))
+            given = (self.args.maven_repo if self.args else None) or os.environ.get("VULNFIX_MAVEN_REPO")
+            if given:
+                self.repo = given.rstrip("/")
+                say(dim(f"Internal repo: {mask_url(self.repo)}  (from --maven-repo / VULNFIX_MAVEN_REPO)"))
+                return self.repo
+            found = maven_repo_candidates(self.root, self.name)
+            self.repo = found[0][0] if found else ""
+            if found:
+                say(dim(f"Internal repo: {mask_url(found[0][0])}  (found in {found[0][1]}; "
+                        "override with --maven-repo)"))
+            if len(found) > 1:
+                say(yellow(f"{len(found)} possible internal repos found; using the first. "
+                           "If it is the wrong one, rerun with --maven-repo <url>:"))
+                for url, where in found:
+                    say(dim(f"  {mask_url(url)}   ({where})"))
         return self.repo
+
+    def published(self, pkg, version):
+        return maven_published(pkg, version)
 
     def display_name(self, entry):
         group, artifact, _ = split_coord(entry)
@@ -729,6 +878,7 @@ class Maven(Ecosystem):
 
     versions = Gradle.versions
     internal_repo = Gradle.internal_repo
+    published = Gradle.published
     display_name = Gradle.display_name
     _describe = Gradle._describe
 
@@ -844,10 +994,37 @@ class Go(Ecosystem):
                     queue.append([p] + path)
         return out
 
+    _proxy_checked = False
+
+    def _check_goproxy(self):
+        """Warn when GOPROXY is the public proxy: the 'internal' check would then be public too."""
+        if self._proxy_checked:
+            return
+        self._proxy_checked = True
+        code, out, _ = run(["go", "env", "GOPROXY"], self.root, show=False)
+        first = re.split(r"[,|]", out.strip())[0] if code == 0 else ""
+        if not first or "proxy.golang.org" in first:
+            say(yellow("GOPROXY is the public proxy (proxy.golang.org), so the 'internal' check below is "
+                       "really a public one. Point it at your internal proxy: go env -w GOPROXY=<url>"))
+
+    def published(self, pkg, version):
+        if pkg == "stdlib":
+            return None
+
+        def esc(s):  # module proxy path escaping: uppercase -> !lowercase
+            return re.sub(r"[A-Z]", lambda m: "!" + m.group(0).lower(), s)
+        text, _ = http_get(f"https://proxy.golang.org/{esc(pkg)}/@v/{esc(version)}.info", quiet=True)
+        try:
+            return to_date(json.loads(text).get("Time")) if text else None
+        except (json.JSONDecodeError, AttributeError):
+            return None
+
     def versions(self, pkg, public):
         if pkg == "stdlib":
             say(dim("Standard library: the fix is a newer Go release (go.dev/dl)."))
             return None
+        if not public:
+            self._check_goproxy()
         env = {"GOPROXY": self.PUBLIC, "GOFLAGS": "-mod=mod"} if public else None
         code, out, err = run(["go", "list", "-m", "-versions", pkg], self.root, env=env)
         if code != 0:
@@ -1028,22 +1205,42 @@ def handle(eco, f, idx, total, report):
     targets = {}
     status_lines = []
     public_only = False
+    wait_notes = []
+    sync_days = getattr(eco.args, "sync_days", None) or SYNC_DAYS
     for m in sorted({major(c.version) for c in vuln}, key=vkey):
         cur = next(c.version for c in vuln if major(c.version) == m)
         fix = relevant_fix(cur, f["fixes"])
-        t_int, jump_i = pick_target(cur, fix, internal or [])
-        t_pub, _ = pick_target(cur, fix, public or [])
+        t_int, jump_i = pick_target(cur, fix, internal or [], f["fixes"])
+        t_pub, jump_p = pick_target(cur, fix, public or [], f["fixes"])
+        waiting = None
         if t_int:
             targets[m] = t_int
             note = yellow(" (major upgrade!)") if jump_i else ""
             status_lines.append(green(f"[OK] {cur} -> {t_int} is available internally") + note)
+            if jump_i and t_pub and not jump_p:
+                waiting = t_pub  # same-major fix exists but has not synced: worth waiting for?
+                status_lines.append(yellow(f"[WAIT] or stay on {major(cur)}.x: {cur} -> {t_pub} exists publicly "
+                                           "but NOT in your internal repo yet"))
         elif t_pub:
             public_only = True
+            waiting = t_pub
             status_lines.append(yellow(f"[WAIT] {cur} -> {t_pub} exists publicly but NOT in your internal repo"))
         elif internal is None and public is None:
             status_lines.append(yellow(f"[?] could not query either registry for {fix}"))
         else:
             status_lines.append(red(f"[NONE] no version >= {fix} published anywhere yet"))
+        if waiting:
+            t_pub = waiting
+            pub = eco.published(pkg, t_pub)
+            if pub:
+                lines, note, overdue = sync_estimate(pub, sync_days)
+                status_lines += ["       " + l for l in lines[:-1]]
+                status_lines.append("       " + (red if overdue else yellow)(lines[-1]))
+                wait_notes.append(f"{t_pub} {note}")
+            else:
+                status_lines.append(dim("       Public release date unknown: cannot estimate when it "
+                                        "reaches the internal repo."))
+                wait_notes.append(f"{t_pub} public only")
     for s in status_lines:
         say(s)
     if internal is None:
@@ -1054,14 +1251,18 @@ def handle(eco, f, idx, total, report):
             row.update(status="not checked (registry unreachable)", action="none yet")
         elif public_only:
             result(yellow("blocked: waiting for the internal mirror to sync."))
-            say("Ask the repository owners when it will be available, and note it in the MR.")
-            row.update(status="waiting for internal mirror", action="none yet")
+            say("Note the expected date in the MR and run the script again after it. "
+                "If it is overdue, ask the repository owners.")
+            row.update(status="waiting for internal mirror" + (f" ({'; '.join(wait_notes)})" if wait_notes else ""),
+                       action="none yet")
         else:
             result(red("no fixed version available.") + " Open a ticket and dismiss/accept with the reason.")
             row.update(status="no fix available", action="ticket")
         return
-    result("fix version(s) to use: " + ", ".join(targets.values()))
-    row["to"] = ", ".join(targets.values())
+    result("fix version(s) to use: " + ", ".join(sorted(set(targets.values()), key=vkey)))
+    if wait_notes:
+        row["wait"] = "; ".join(wait_notes)
+    row["to"] = ", ".join(sorted(set(targets.values()), key=vkey))
     next_step("see the recommended fix (nothing changes without your 'y').")
 
     # ---- STEP 4: fix
@@ -1095,8 +1296,11 @@ def write_report(path, report, eco):
              "| --- | --- | --- | --- | --- | --- | --- | --- |"]
     for r in report:
         what = (r.get("what") or "-").replace("|", "/")
+        status = r["status"] or "-"
+        if r.get("wait"):
+            status += f" (also waiting: {r['wait']})"
         lines.append(f"| {r['cve']} | `{r['package']}` | {what} | {r.get('needed_by') or '-'} | "
-                     f"{r['from'] or '-'} | {r['to'] or '-'} | {r['action'] or '-'} | {r['status'] or '-'} |")
+                     f"{r['from'] or '-'} | {r['to'] or '-'} | {r['action'] or '-'} | {status} |")
     lines += ["", f"Verified with: `{eco.verify_hint()}`", ""]
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines))
@@ -1111,6 +1315,8 @@ def main():
     ap.add_argument("--maven-repo", help="internal Maven repo URL (Gradle/Maven); or VULNFIX_MAVEN_REPO")
     ap.add_argument("--gradle-module", help="Gradle subproject, e.g. app (runs :app:dependencyInsight)")
     ap.add_argument("--report", default="vulnfix-report.md", help="report file for the MR")
+    ap.add_argument("--sync-days", type=int, default=SYNC_DAYS,
+                    help=f"days a public release takes to reach the internal repo (default {SYNC_DAYS})")
     ap.add_argument("--no-pause", action="store_true", help="don't stop between steps")
     ap.add_argument("--no-color", action="store_true")
     ap.add_argument("--no-describe", action="store_true", help="skip the Explain step (no registry lookups)")
